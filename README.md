@@ -15,6 +15,7 @@
    - 按主键升序查找第一条未翻译、失败或源文已变化的记录。
    - `--limit N` 表示从该记录开始处理接下来的 N 篇文章。
    - 已成功翻译且源文未变化的记录不会重复翻译。
+   - 需要重译某些文章时，可用 `--ids` / `--retranslate` 指定 `log_ID` 强制重新翻译，忽略已有状态和 `--limit`。
 
 3. **准确记录进度**
    - 每条记录的状态写入目标表的 `log_TransStatus`、`log_TransModel`、`log_TransError`、`log_TransTime`、`log_TransHash`。
@@ -148,6 +149,41 @@ python translate_blog.py --engine deepseek --limit 10
 python translate_blog.py --engine doubao-seed-translation --limit 10
 ```
 
+重新翻译指定 ID 的记录（无论之前是否翻译成功都会重译，可配合 `--dry-run` 先确认）：
+
+```powershell
+python translate_blog.py --ids 12,34,56
+python translate_blog.py --retranslate 12,34,56
+python translate_blog.py --ids 12 --ids 34 --engine deepseek
+python translate_blog.py --retranslate --ids 12,34 --dry-run
+```
+
+完整例子：`translate.env` 已配置好，现在想把 `log_ID` 为 12 和 34 的两篇文章改用 DeepSeek 重译。
+
+第一步，先预览将处理的记录（不会调用 API，也不会改数据库）：
+
+```powershell
+python translate_blog.py --retranslate 12,34 --engine deepseek --dry-run
+```
+
+```text
+Pending 2 record(s), log_ID: 12, 34
+Dry-run / init-only: no translation was called.
+```
+
+第二步，去掉 `--dry-run` 正式重译；即使这两篇之前已翻译成功，也会重新生成结果并覆盖目标表：
+
+```powershell
+python translate_blog.py --retranslate 12,34 --engine deepseek
+```
+
+```text
+Pending 2 record(s), log_ID: 12, 34
+[OK] log_ID=12 (2.1s) -> Example Translated Title
+[OK] log_ID=34 (3.4s) -> Another Translated Title
+retranslate ids=12,34; deepseek: requested=2, succeeded=2, failed=0
+```
+
 使用火山方舟的 OpenAI 兼容接口时，把地址设为配置中的 `DEEPSEEK_BASE_URL`，模型名按需填写；程序会自动使用 `ARK_API_KEY`。方舟账户需要先在控制台开通对应模型，否则会返回 `HTTP 404 ModelNotOpen`。
 
 查看进度记录：
@@ -169,7 +205,9 @@ python _inspect.py
 | `--target-table` | 来自配置 `TARGET_TABLE` | 目标表名：`blog_Article_Trans` |
 | `--progress-table` | 来自配置 `PROGRESS_TABLE` | 进度表名：`blog_Article_Trans_Progress` |
 | `--engine` | 来自配置 `TRANSLATE_ENGINE` | 翻译引擎 |
-| `--limit` | `10` | 本次翻译的文章数量 |
+| `--limit` | `10` | 本次翻译的文章数量；使用 `--ids` / `--retranslate` 时忽略 |
+| `--ids` / `--id` | 无 | 重新翻译指定 `log_ID`，支持逗号分隔或重复传入，例如 `--ids 12,34` |
+| `--retranslate` | 无 | `--ids` 的别名；也可直接接 ID，如 `--retranslate 12,34`，或配合 `--ids` 使用 |
 | `--workers` | `4` | 单篇文章内并行翻译的块数 |
 | `--article-workers` | `1` | 单批次内并行处理的文章数 |
 | `--chunk-chars` | `600` | 单次 API 请求的最大字符数；HTML 密集文章可调到 400 |
@@ -209,6 +247,10 @@ python _inspect.py
 ### 8.3 每次运行记录
 
 进度表 `blog_Article_Trans_Progress` 记录 `run_id`、引擎、起止记录 ID、请求/成功/失败数量、开始与结束时间、状态、摘要以及最后一条成功记录的信息。续跑依据每条记录的状态和哈希，而不是只看最后一条成功记录，因此中间失败的条目会优先重试，后续已成功的条目不会重复翻译。
+
+### 8.4 指定 ID 重新翻译
+
+传入 `--ids` / `--retranslate` 后，程序直接从源表读取这些 `log_ID` 对应的记录，不检查目标表状态和源文哈希；翻译完成后覆盖目标表中的标题、摘要、正文、`_EN` 字段及翻译状态字段。不存在的 ID 会在 stderr 提示，其余 ID 仍会处理。进度表的 `message` 字段会以 `retranslate ids=...` 开头，便于与普通续跑区分。
 
 ---
 

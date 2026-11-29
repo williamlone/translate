@@ -188,6 +188,27 @@ def load_glossary(path: Optional[str]) -> Dict[str, str]:
     return glossary
 
 
+def parse_id_list(values: Sequence[str]) -> List[int]:
+    """Parse one or more comma-separated log_ID values into a unique int list."""
+    ids: List[int] = []
+    seen = set()
+    for value in values:
+        for part in str(value).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                row_id = int(part)
+            except ValueError as exc:
+                raise ValueError(f"invalid log_ID: {part!r}") from exc
+            if row_id < 1:
+                raise ValueError(f"log_ID must be >= 1: {row_id}")
+            if row_id not in seen:
+                seen.add(row_id)
+                ids.append(row_id)
+    return ids
+
+
 def connect_access(db_path: str, readonly: bool = False) -> pyodbc.Connection:
     driver = os.environ.get("ACCESS_ODBC_DRIVER", "Microsoft Access Driver (*.mdb, *.accdb)")
     abs_path = resolve_local_path(db_path)
@@ -529,6 +550,34 @@ def fetch_pending(
         row = row_to_dict(cur.description, raw)
         full_rows.append((row, source_hash))
     return full_rows
+
+
+def fetch_rows_by_ids(
+    cur: pyodbc.Cursor, source: str, ids: Sequence[int]
+) -> List[Tuple[Dict[str, Any], str]]:
+    """Fetch the requested rows directly, regardless of their translation status."""
+    if not ids:
+        return []
+    placeholders = ", ".join("?" for _ in ids)
+    cur.execute(
+        f"SELECT * FROM {q(source)} WHERE {q('log_ID')} IN ({placeholders}) ORDER BY log_ID",
+        list(ids),
+    )
+    rows: List[Tuple[Dict[str, Any], str]] = []
+    description = cur.description
+    for raw in cur.fetchall():
+        row = row_to_dict(description, raw)
+        rows.append((row, hash_source_row(row)))
+
+    found = {row["log_ID"] for row, _ in rows}
+    missing = [row_id for row_id in ids if row_id not in found]
+    if missing:
+        print(
+            "Warning: log_ID not found in source table: "
+            + ", ".join(str(row_id) for row_id in missing),
+            file=sys.stderr,
+        )
+    return rows
 
 
 def post_json(
@@ -1052,6 +1101,7 @@ def start_run(
     run_id: str,
     engine: str,
     pending: Sequence[Tuple[Dict[str, Any], str]],
+    note: Optional[str] = None,
 ) -> None:
     first_id = pending[0][0]["log_ID"] if pending else None
     last_id = pending[-1][0]["log_ID"] if pending else None
@@ -1071,7 +1121,7 @@ def start_run(
             0,
             now(),
             "running",
-            None,
+            note,
             None,
             None,
         ),
@@ -1152,6 +1202,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="translation engine",
     )
     parser.add_argument("--limit", type=int, default=10, help="number of articles to translate")
+    parser.add_argument(
+        "--ids",
+        "--id",
+        dest="ids",
+        action="append",
+        metavar="ID[,ID...]",
+        help="retranslate the specified log_ID(s), ignoring the saved translation status",
+    )
+    parser.add_argument(
+        "--retranslate",
+        dest="retranslate_ids",
+        nargs="?",
+        const="",
+        action="append",
+        metavar="ID[,ID...]",
+        help="retranslate given log_ID(s); without IDs must be combined with --ids",
+    )
     parser.add_argument("--env-file", default=os.environ.get("ENV_FILE"))
     parser.add_argument("--glossary", default=os.environ.get("GLOSSARY_FILE"))
     parser.add_argument("--workers", type=int, default=4, help="parallel chunks per article")
@@ -1198,6 +1265,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("--workers and --article-workers must be >= 1")
     if args.chunk_chars < 100:
         parser.error("--chunk-chars must be >= 100")
+    try:
+        args.target_ids = parse_id_list(
+            [*(args.ids or []), *(args.retranslate_ids or [])]
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.retranslate_ids is not None and not args.target_ids:
+        parser.error("--retranslate requires log_ID(s), e.g. --retranslate 12,13 or --retranslate --ids 12")
     return args
 
 
@@ -1272,10 +1347,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if copied:
             print(f"Bootstrapped {copied} existing translated rows from source.")
 
-        completed = load_completed(cur, args.target_table)
-        pending = fetch_pending(cur, args.source_table, completed, args.limit)
+        if args.target_ids:
+            pending = fetch_rows_by_ids(cur, args.source_table, args.target_ids)
+            note = "retranslate ids=" + ",".join(str(i) for i in args.target_ids)
+        else:
+            completed = load_completed(cur, args.target_table)
+            pending = fetch_pending(cur, args.source_table, completed, args.limit)
+            note = None
 
         if not pending:
+            if args.target_ids:
+                print("No matching records found for the specified log_ID(s).", file=sys.stderr)
+                return 1
             print("No pending records. Translation progress is complete.")
             return 0
 
@@ -1288,7 +1371,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         run_id = uuid.uuid4().hex
         engine_name = translator.name if translator else args.engine
-        start_run(conn, cur, args.progress_table, run_id, engine_name, pending)
+        start_run(conn, cur, args.progress_table, run_id, engine_name, pending, note)
 
         progress = ProgressBar(len(pending))
         try:
@@ -1339,6 +1422,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
         message = f"{engine_name}: requested={len(pending)}, succeeded={succeeded}, failed={failed}"
+        if note:
+            message = f"{note}; {message}"
         finish_run(
             conn,
             cur,
